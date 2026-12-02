@@ -12,6 +12,8 @@
 [![Android APK](https://github.com/batatinhafcbatatinha-pixel/SMB-UI/actions/workflows/android.yml/badge.svg)](https://github.com/batatinhafcbatatinha-pixel/SMB-UI/actions/workflows/android.yml)
 ![Platform](https://img.shields.io/badge/platform-Android-3DDC84?logo=android&logoColor=white)
 
+**English** | [Português (Brasil)](docs/README.pt-BR.md)
+
 </div>
 
 ---
