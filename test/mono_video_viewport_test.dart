@@ -3,7 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:smb_media_viewer/widgets/mono_video_viewport.dart';
 
 void main() {
-  testWidgets('Kandao SBS shows one eye; drag, FOV and reset preserve player', (
+  testWidgets('Kandao SBS shows one eye; pinch zooms without resizing player', (
     tester,
   ) async {
     var interactions = 0;
@@ -26,25 +26,67 @@ void main() {
     final crop = find.byKey(const ValueKey('mono-eye-crop'));
     final player = find.byKey(const ValueKey('player'));
     final element = tester.element(player);
+    final playerSize = tester.getSize(player);
+    expect(playerSize.width, closeTo(tester.getSize(crop).width * 2, .01));
+    // FOV is changed only by pinching: there is no FOV control.
+    expect(find.byType(Slider), findsNothing);
+
+    Rect eyeRect() => tester.getRect(crop);
+    final before = eyeRect();
+
+    // Pinch out around a point: the eye grows by the same factor on both
+    // axes (no distortion), the point under the fingers stays put, and the
+    // player itself is never resized (the native surface would lag behind).
+    const focus = Offset(300, 300);
+    final eyePointUnderFingers =
+        Offset(
+          (focus.dx - before.left) / before.width,
+          (focus.dy - before.top) / before.height,
+        );
+    final a = await tester.startGesture(focus - const Offset(40, 0));
+    final b = await tester.startGesture(focus + const Offset(40, 0));
+    await tester.pump();
+    for (var i = 1; i <= 10; i++) {
+      await a.moveTo(focus - Offset(40.0 + 4 * i, 0));
+      await b.moveTo(focus + Offset(40.0 + 4 * i, 0));
+      await tester.pump();
+    }
+    await a.up();
+    await b.up();
+    await tester.pump();
+    final zoomed = eyeRect();
+    expect(zoomed.width / before.width, greaterThan(1.2));
     expect(
-      tester.getSize(player).width,
-      closeTo(tester.getSize(crop).width * 2, .01),
+      zoomed.width / zoomed.height,
+      closeTo(before.width / before.height, 1e-6),
     );
-    final before = tester.getTopLeft(crop);
-    await tester.dragFrom(const Offset(400, 350), const Offset(90, 30));
-    await tester.pump();
-    expect(tester.getTopLeft(crop), isNot(before));
-    expect(interactions, greaterThan(0));
-    tester.widget<Slider>(find.byKey(const ValueKey('mono-fov'))).onChanged!(
-      35,
+    expect(
+      zoomed.topLeft +
+          Offset(
+            zoomed.width * eyePointUnderFingers.dx,
+            zoomed.height * eyePointUnderFingers.dy,
+          ),
+      // Within one move step: the gesture starts after the recognizer slop.
+      offsetMoreOrLessEquals(focus, epsilon: 6),
     );
-    await tester.pump();
-    expect(find.text('FOV 35°'), findsOneWidget);
+    expect(tester.getSize(player), playerSize);
     expect(tester.element(player), same(element));
+    expect(interactions, greaterThan(0));
+
+    // One-finger drag looks around: sideways and up/down.
+    await tester.dragFrom(const Offset(400, 350), const Offset(90, 0));
+    await tester.pump();
+    expect(eyeRect().left, greaterThan(zoomed.left + 50));
+    final afterSideways = eyeRect();
+    await tester.dragFrom(const Offset(400, 350), const Offset(0, 80));
+    await tester.pump();
+    expect(eyeRect().top, greaterThan(afterSideways.top + 40));
+    expect(eyeRect().left, afterSideways.left);
+
     await tester.tap(find.byTooltip('Centralizar visão'));
     await tester.pump();
-    expect(find.text('FOV 75°'), findsOneWidget);
-    expect(tester.getTopLeft(crop), before);
+    expect(eyeRect(), rectMoreOrLessEquals(before, epsilon: 1e-6));
+    expect(tester.element(player), same(element));
   });
   testWidgets(
     'normal mode keeps entire frame and switching keeps player mounted',
@@ -70,10 +112,9 @@ void main() {
         tester.getSize(player),
         tester.getSize(find.byKey(const ValueKey('mono-eye-crop'))),
       );
-      expect(find.byType(Slider), findsNothing);
       await tester.pumpWidget(viewer(true));
       expect(tester.element(player), same(element));
-      expect(find.byType(Slider), findsOneWidget);
+      expect(find.byTooltip('Centralizar visão'), findsOneWidget);
     },
   );
   testWidgets(

@@ -6,6 +6,7 @@ import org.videolan.libvlc.MediaPlayer;
 import org.videolan.libvlc.RendererDiscoverer;
 import org.videolan.libvlc.RendererItem;
 import org.videolan.libvlc.interfaces.IMedia;
+import org.videolan.libvlc.interfaces.IVLCVout;
 
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -71,7 +72,7 @@ final class FlutterVlcPlayer implements PlatformView {
         rendererEventChannel.setStreamHandler(null);
         if (mediaPlayer != null) {
             mediaPlayer.stop();
-            mediaPlayer.getVLCVout().detachViews();
+            safeDetach();
             mediaPlayer.release();
             mediaPlayer = null;
         }
@@ -172,7 +173,7 @@ final class FlutterVlcPlayer implements PlatformView {
                     wasPlaying = mediaPlayer.isPlaying();
                     mediaPlayer.pause();
                     mediaPlayer.setVideoTrackEnabled(false);
-                    mediaPlayer.getVLCVout().detachViews();
+                    safeDetach();
                 }
                 return false; //do not return true if you reuse it.
             }
@@ -189,19 +190,29 @@ final class FlutterVlcPlayer implements PlatformView {
             public void onLayoutChange(View view, int left, int top, int right, int bottom, int oldLeft, int oldTop, int oldRight, int oldBottom) {
                 log("onLayoutChange");
                 //
-                if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
-                    mediaPlayer.pause();
-                    mediaPlayer.setVideoTrackEnabled(false);
-                    mediaPlayer.getVLCVout().detachViews();
-                    mediaPlayer.getVLCVout().setWindowSize(view.getWidth(), view.getHeight());
-                    mediaPlayer.getVLCVout().setVideoView((TextureView) view);
-                    mediaPlayer.getVLCVout().attachViews();
+                if (left == oldLeft && top == oldTop && right == oldRight && bottom == oldBottom)
+                    return;
+                if (isDisposed || mediaPlayer == null)
+                    return;
+                final IVLCVout vout = mediaPlayer.getVLCVout();
+                // The size alone changed while the surface is attached: resizing the
+                // window is enough. Detaching and re-attaching here on every layout
+                // pass (page swipes, zoom) recreated the vout repeatedly and crashed
+                // with an NPE in AWindow.detachViews when the surface was already gone.
+                if (vout.areViewsAttached()) {
+                    vout.setWindowSize(view.getWidth(), view.getHeight());
+                    return;
+                }
+                // Not attached and no surface yet: onSurfaceTextureAvailable attaches.
+                if (!textureView.isAvailable())
+                    return;
+                try {
+                    vout.setWindowSize(view.getWidth(), view.getHeight());
+                    vout.setVideoView((TextureView) view);
+                    vout.attachViews();
                     mediaPlayer.setVideoTrackEnabled(true);
-                    // hacky way to prevent video pixeling, it might be larger than buffer size
-                    long tmpTime = mediaPlayer.getTime() - 500;
-                    if (tmpTime > 0)
-                        mediaPlayer.setTime(tmpTime);
-                    mediaPlayer.play();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "re-attach on layout change failed", e);
                 }
             }
         });
@@ -638,6 +649,20 @@ final class FlutterVlcPlayer implements PlatformView {
 
     Boolean stopRecording() {
         return mediaPlayer.record(null);
+    }
+
+    /** detachViews() on a vout without a live surface throws an NPE inside AWindow. */
+    private void safeDetach() {
+        if (mediaPlayer == null)
+            return;
+        final IVLCVout vout = mediaPlayer.getVLCVout();
+        if (!vout.areViewsAttached())
+            return;
+        try {
+            vout.detachViews();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "detachViews failed", e);
+        }
     }
 
     private void log(String message) {

@@ -15,7 +15,8 @@ dependencies:
   flutter_vlc_player:
     path: third_party/flutter_vlc_player
   image: ^4.7.1
-  video_thumbnail: ^0.5.0
+  video_thumbnail:
+    path: third_party/video_thumbnail
   shared_preferences: ^2.0.15
   crop_your_image: ^2.0.0
   video_trimmer: ^5.0.0

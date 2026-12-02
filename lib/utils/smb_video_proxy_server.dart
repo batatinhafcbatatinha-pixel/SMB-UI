@@ -346,7 +346,28 @@ class SmbVideoProxyServer {
   void unregisterSource(String? token) {
     if (token == null || token.isEmpty) return;
     final source = _sources.remove(token);
-    source?.chunkBuffer.clear();
+    if (source == null) return;
+    source.chunkBuffer.clear();
+    _closedTokens.add(token);
+    while (_closedTokens.length > _maxClosedTokens) {
+      _closedTokens.remove(_closedTokens.first);
+    }
+  }
+
+  /// Tokens of sources closed while a reader may still hold their URL.
+  /// Android's HTTP data source retries every error response (404, 500)
+  /// about every 3 s for half a minute, which kept a dead thumbnail or
+  /// duration extractor busy and its executor thread blocked. An empty 200
+  /// ends it at once: offset 0 reads as end of stream, and a ranged read
+  /// answered with 200 is "unsupported", which it does not retry.
+  final LinkedHashSet<String> _closedTokens = LinkedHashSet<String>();
+  static const int _maxClosedTokens = 256;
+
+  Future<void> _respondClosed(HttpRequest req) async {
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.contentType = ContentType('video', 'mp4');
+    req.response.headers.set(HttpHeaders.contentLengthHeader, 0);
+    await req.response.close();
   }
 
   Future<void> _serve() async {
@@ -374,6 +395,10 @@ class SmbVideoProxyServer {
 
       final token = req.uri.queryParameters['token'];
       final source = token != null ? _sources[token] : null;
+      if (source == null && _closedTokens.contains(token)) {
+        await _respondClosed(req);
+        return;
+      }
       if (source == null) {
         req.response.statusCode = HttpStatus.notFound;
         await req.response.close();
@@ -434,10 +459,15 @@ class SmbVideoProxyServer {
 
       await _streamRange(req, source, safeStart, safeEnd, partial: true);
     } catch (e) {
-      debugPrint('[SmbVideoProxy] request failed: $e');
+      // A source closed under an open request is expected (the viewer moved
+      // on or thumbnail loading was paused); anything else is worth a log.
+      if (e is! StateError) debugPrint('[SmbVideoProxy] request failed: $e');
       try {
+        // Throws once headers are out (mid-stream): then only closing remains.
         req.response.statusCode = HttpStatus.internalServerError;
         req.response.write('Video stream unavailable');
+      } catch (_) {}
+      try {
         await req.response.close();
       } catch (_) {}
     }

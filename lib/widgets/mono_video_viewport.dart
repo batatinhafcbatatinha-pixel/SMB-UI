@@ -26,17 +26,37 @@ class MonoVideoViewport extends StatefulWidget {
 
 class _MonoVideoViewportState extends State<MonoVideoViewport> {
   EyeLayout _layout = EyeLayout.auto;
-  double _fov = 75;
-  double _startZoom = 1;
-  Offset _pan = Offset.zero;
-  Offset _lastFocus = Offset.zero;
   static const _baseFov = 100.0;
-  double get _zoom =>
-      math.tan(_baseFov * math.pi / 360) / math.tan(_fov * math.pi / 360);
+  static const _minFov = 35.0;
+  static const _defaultFov = 75.0;
+  double _fov = _defaultFov;
+  // Pan of the zoomed eye, in viewport pixels, from the centered position.
+  Offset _pan = Offset.zero;
+  // Last scale and focal point seen in the current gesture. Updates are
+  // applied step by step: the point under the fingers stays under them, as
+  // when zooming a photo, even when a finger joins or leaves mid-gesture
+  // (the recognizer restarts the gesture then, and onScaleStart resets these).
+  double _lastScale = 1;
+  Offset _lastFocal = Offset.zero;
+
+  static double _zoomFor(double fov) =>
+      math.tan(_baseFov * math.pi / 360) / math.tan(fov * math.pi / 360);
+  static double _fovFor(double zoom) =>
+      math.atan(math.tan(_baseFov * math.pi / 360) / zoom) * 360 / math.pi;
+  double get _zoom => _zoomFor(_fov);
+  static final double _maxZoom = _zoomFor(_minFov);
+
+  Offset _clampPan(Offset pan, Size eye, Size view, double zoom) {
+    final maxX = math.max(0.0, (eye.width * zoom - view.width) / 2);
+    final maxY = math.max(0.0, (eye.height * zoom - view.height) / 2);
+    return Offset(pan.dx.clamp(-maxX, maxX), pan.dy.clamp(-maxY, maxY));
+  }
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, bounds) {
+      final view = bounds.biggest;
+      final center = view.center(Offset.zero);
       final sourceAspect = widget.sourceAspectRatio;
       final layout = _layout == EyeLayout.auto
           ? (sourceAspect >= 3 ? EyeLayout.sideBySide : EyeLayout.mono)
@@ -46,19 +66,26 @@ class _MonoVideoViewportState extends State<MonoVideoViewport> {
           : 1.0;
       final rows = widget.enabled && layout == EyeLayout.overUnder ? 2.0 : 1.0;
       final eyeAspect = sourceAspect * rows / columns;
+      // The player keeps one size while zooming: zoom and pan are a GPU
+      // transform with the same scale on both axes, so the picture never
+      // stretches. Resizing the native VLC surface per pinch frame made it
+      // render at the old size (squeezed) until it caught up.
       // Normal mode: the player always fills the viewport and VLC letterboxes
       // the frame itself. Sizing it to the video's aspect made the native
       // surface resize once the size became known (seconds after opening),
       // and VLC showed a small, then squeezed, picture until it caught up.
-      final height = widget.enabled
-          ? math.max(bounds.maxHeight, bounds.maxWidth / eyeAspect) * _zoom
-          : bounds.maxHeight;
-      final width = widget.enabled ? height * eyeAspect : bounds.maxWidth;
-      final maxX = math.max(0.0, (width - bounds.maxWidth) / 2);
-      final maxY = math.max(0.0, (height - bounds.maxHeight) / 2);
-      _pan = widget.enabled
-          ? Offset(_pan.dx.clamp(-maxX, maxX), _pan.dy.clamp(-maxY, maxY))
-          : Offset.zero;
+      final eyeHeight = widget.enabled
+          ? math.max(view.height, view.width / eyeAspect)
+          : view.height;
+      final eye = Size(
+        widget.enabled ? eyeHeight * eyeAspect : view.width,
+        eyeHeight,
+      );
+      final zoom = widget.enabled ? _zoom : 1.0;
+      _pan = widget.enabled ? _clampPan(_pan, eye, view, zoom) : Offset.zero;
+      final transform = Matrix4.identity()
+        ..translateByDouble(_pan.dx, _pan.dy, 0, 1)
+        ..scaleByDouble(zoom, zoom, 1, 1);
       return Stack(
         fit: StackFit.expand,
         children: [
@@ -68,48 +95,54 @@ class _MonoVideoViewportState extends State<MonoVideoViewport> {
             onScaleStart: !widget.enabled
                 ? null
                 : (details) {
-                    _startZoom = _zoom;
-                    _lastFocus = details.localFocalPoint;
+                    _lastScale = 1;
+                    _lastFocal = details.localFocalPoint;
                     widget.onInteraction();
                   },
             onScaleUpdate: !widget.enabled
                 ? null
                 : (details) {
+                    final step = details.scale / _lastScale;
+                    final previousFocal = _lastFocal;
+                    _lastScale = details.scale;
+                    _lastFocal = details.localFocalPoint;
                     setState(() {
-                      final zoom = _startZoom * details.scale;
-                      _fov =
-                          (math.atan(
-                                    math.tan(_baseFov * math.pi / 360) / zoom,
-                                  ) *
-                                  360 /
-                                  math.pi)
-                              .clamp(35.0, _baseFov);
-                      _pan += details.localFocalPoint - _lastFocus;
-                      _lastFocus = details.localFocalPoint;
+                      final before = _zoom;
+                      final next = (before * step).clamp(1.0, _maxZoom);
+                      _fov = _fovFor(next);
+                      _pan = _clampPan(
+                        details.localFocalPoint -
+                            center -
+                            (previousFocal - center - _pan) * (next / before),
+                        eye,
+                        view,
+                        next,
+                      );
                     });
                     widget.onInteraction();
                   },
             child: ClipRect(
-              child: Stack(
-                children: [
-                  Positioned(
-                    left: (bounds.maxWidth - width) / 2 + _pan.dx,
-                    top: (bounds.maxHeight - height) / 2 + _pan.dy,
-                    width: width,
-                    height: height,
-                    child: ClipRect(
-                      key: const ValueKey('mono-eye-crop'),
-                      child: OverflowBox(
-                        alignment: Alignment.topLeft,
-                        minWidth: width * columns,
-                        maxWidth: width * columns,
-                        minHeight: height * rows,
-                        maxHeight: height * rows,
-                        child: widget.child,
-                      ),
+              child: OverflowBox(
+                minWidth: eye.width,
+                maxWidth: eye.width,
+                minHeight: eye.height,
+                maxHeight: eye.height,
+                child: Transform(
+                  key: const ValueKey('mono-eye-transform'),
+                  alignment: Alignment.center,
+                  transform: transform,
+                  child: ClipRect(
+                    key: const ValueKey('mono-eye-crop'),
+                    child: OverflowBox(
+                      alignment: Alignment.topLeft,
+                      minWidth: eye.width * columns,
+                      maxWidth: eye.width * columns,
+                      minHeight: eye.height * rows,
+                      maxHeight: eye.height * rows,
+                      child: widget.child,
                     ),
                   ),
-                ],
+                ),
               ),
             ),
           ),
@@ -173,31 +206,10 @@ class _MonoVideoViewportState extends State<MonoVideoViewport> {
                           onPressed: () {
                             setState(() {
                               _pan = Offset.zero;
-                              _fov = 75;
+                              _fov = _defaultFov;
                             });
                             widget.onInteraction();
                           },
-                        ),
-                      ],
-                    ),
-                    Row(
-                      children: [
-                        const SizedBox(width: 12),
-                        Text(
-                          'FOV ${_fov.round()}°',
-                          style: const TextStyle(color: Colors.white),
-                        ),
-                        Expanded(
-                          child: Slider(
-                            key: const ValueKey('mono-fov'),
-                            value: _fov,
-                            min: 35,
-                            max: _baseFov,
-                            onChanged: (value) {
-                              setState(() => _fov = value);
-                              widget.onInteraction();
-                            },
-                          ),
                         ),
                       ],
                     ),

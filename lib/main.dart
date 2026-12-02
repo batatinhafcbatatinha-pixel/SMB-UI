@@ -2976,6 +2976,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               VlcAdvancedOptions.networkCaching(profile.networkCachingMs),
             ]),
             http: VlcHttpOptions([VlcHttpOptions.httpReconnect(true)]),
+            // The viewer shows no subtitles or OSD. Without this, libvlc loads its
+            // text renderer on every video and fails on One UI, where the
+            // hardcoded /system/fonts/Roboto-Regular.ttf cannot be opened.
+            extras: ['--no-spu'],
           ),
         );
         controller.addOnInitListener(() async {

@@ -100,9 +100,22 @@ void main() {
     await response.drain<void>();
   });
 
-  test('unregistered source is inaccessible', () async {
+  test('closed source ends readers with an empty body, not an error', () async {
     smbVideoProxyServer.unregisterSource(uri.queryParameters['token']);
-    final response = await request();
+    for (final range in [null, 'bytes=0-', 'bytes=64-']) {
+      final response = await request(range: range);
+      // Android's HTTP source retries error codes for ~30 s; a 200 with no
+      // bytes is end of stream (offset 0) or unsupported (ranged), not retried.
+      expect(response.statusCode, 200);
+      expect(response.contentLength, 0);
+      expect(await response.expand((bytes) => bytes).toList(), isEmpty);
+    }
+  });
+
+  test('unknown token is not found', () async {
+    final response = await client
+        .getUrl(uri.replace(queryParameters: {'token': 'never-registered'}))
+        .then((r) => r.close());
     expect(response.statusCode, 404);
     await response.drain<void>();
   });
