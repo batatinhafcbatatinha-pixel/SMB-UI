@@ -49,11 +49,6 @@ jobs:
       - name: Rename APK
         run: mv build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/SMB-Media-Viewer.apk
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: SMB-Media-Viewer-apk
-          path: build/app/outputs/flutter-apk/SMB-Media-Viewer.apk
-
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
