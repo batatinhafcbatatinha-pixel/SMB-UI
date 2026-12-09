@@ -230,6 +230,8 @@ class SMBClient {
       },
       connectionKey: connectionKey,
       maxAttempts: 3,
+      // The user is waiting on it: never queue it behind thumbnail work.
+      bypassSemaphore: true,
     );
   }
 
@@ -256,6 +258,7 @@ class SMBClient {
       },
       connectionKey: connectionKey,
       maxAttempts: 3,
+      bypassSemaphore: true,
     );
   }
 
@@ -411,6 +414,7 @@ class SMBClient {
     String username = '',
     String password = '',
     bool playback = false,
+    bool headerProbe = false,
   }) {
     final connectionKey = '$ip:$share';
     final normPath = _normalizeSmbPath(path);
@@ -418,7 +422,10 @@ class SMBClient {
       // Playback reads get their own lane (here and natively): queued behind
       // background thumbnail reads, a video's first chunk waited 20 s+.
       // The proxy already bounds how many of them are in flight.
-      bypassSemaphore: playback,
+      // Header probes (a few KB for a video's duration) skip the queue too:
+      // behind whole-image thumbnail reads each one waited seconds. The
+      // thumbnail loader bounds how many run at once.
+      bypassSemaphore: playback || headerProbe,
       () async {
         final result = await platform.invokeMethod('readSmbFileChunk', {
           'ip': ip,

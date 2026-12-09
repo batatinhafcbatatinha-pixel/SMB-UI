@@ -64,6 +64,8 @@ class ThumbnailWorkItem {
   // Campos internos para processamento
   String? localPath;
   bool processingStarted = false;
+  // Dispatched from the background (medium/low) buckets.
+  bool background = false;
 
   // Cancelamento
   bool _cancelled = false;
@@ -217,8 +219,13 @@ class ParallelThumbnailLoader {
   // _maxActiveDownloads deve ser <= permits do SMB semaphore para não acumular
   // Futures esperando acquire (causa callbacks FlutterJNI-detached depois).
   static const int _maxActiveDownloads = 2;
-  // Metadata usa ranged reads leves — um por vez evita contenção com downloads.
-  static const int _maxActiveMetadata = 1;
+  // Metadata são leituras de poucos KB, dominadas pela latência da rede: com
+  // uma por vez, ordenar uma pasta por duração levava minutos.
+  static const int _maxActiveMetadata = 3;
+  // Downloads de fundo (pré-carga da pasta) usam no máximo um slot: o outro
+  // fica livre para o que está na tela.
+  static const int _maxActiveBackgroundDownloads = 1;
+  static const int _maxVideoFullFetchBytes = 16 * 1024 * 1024;
   // Processing usa compute() em isolates — independente do SMB, pode ser paralelo.
   // Limitado a 2: com 3+ isolates simultâneos o engine Dart pode crashar (SIGSEGV)
   // quando o usuário navega de volta enquanto os isolates ainda estão rodando.
@@ -253,6 +260,7 @@ class ParallelThumbnailLoader {
     (_queuedByPath[item.path] ??= []).add(item);
     if (item.type == WorkType.metadata) {
       _metadataQueue.addLast(item);
+      if (!metadataBusy.value) metadataBusy.value = true;
     } else if (item.priority == LoadPriority.critical) {
       _markCritical(item);
     } else {
@@ -283,6 +291,16 @@ class ParallelThumbnailLoader {
   final Map<String, ThumbnailWorkItem> _activeProcessing = {};
   final Map<String, ThumbnailWorkItem> _activeMetadata = {};
 
+  /// True while video durations are still queued or being read.
+  final ValueNotifier<bool> metadataBusy = ValueNotifier<bool>(false);
+
+  void _updateMetadataBusy() {
+    final busy =
+        _activeMetadata.isNotEmpty ||
+        _metadataQueue.any((i) => _isDispatchable(i));
+    if (metadataBusy.value != busy) metadataBusy.value = busy;
+  }
+
   // Controle de execução
   bool _isRunning = false;
   bool _paused = false;
@@ -294,6 +312,9 @@ class ParallelThumbnailLoader {
   // Estatísticas
   final _stats = _LoaderStats();
   final List<String> _failedPaths = [];
+  // Thumbnails that failed in this folder. Cells re-request on every rebuild,
+  // which retried each failure (up to megabytes of reads) again and again.
+  final Set<String> _failedThumbnails = {};
 
   /// Stream de estatísticas
   Stream<LoaderStats> get statsStream => _statsController.stream;
@@ -317,6 +338,10 @@ class ParallelThumbnailLoader {
 
     for (final item in items) {
       final cacheKey = '${item.path}_${item.type.name}';
+      if (item.type == WorkType.thumbnail &&
+          _failedThumbnails.contains(item.path)) {
+        continue;
+      }
       if (!_processedPaths.contains(cacheKey)) {
         newItems.add(item);
         _processedPaths.add(cacheKey);
@@ -457,11 +482,13 @@ class ParallelThumbnailLoader {
     }
 
     _clearQueue();
+    _updateMetadataBusy();
     smbVideoProxyServer.closeThumbnailSources();
     // Keep active work counted until it completes, including cancelled I/O.
     // Otherwise opening another folder can exceed the concurrency limits.
     _processedPaths.clear();
     _failedPaths.clear();
+    _failedThumbnails.clear();
 
     _stats.reset();
     _notifyStatsUpdate();
@@ -595,6 +622,7 @@ class ParallelThumbnailLoader {
     }
     for (var p = 1; p < _thumbBuckets.length && item == null; p++) {
       final bucket = _thumbBuckets[p];
+      if (p >= LoadPriority.medium.index && !_backgroundSlotFree()) break;
       while (bucket.isNotEmpty) {
         final candidate = bucket.removeFirst();
         if (candidate.priority.index != p) {
@@ -610,6 +638,7 @@ class ParallelThumbnailLoader {
 
     if (item == null) return false;
 
+    item.background = item.priority.index >= LoadPriority.medium.index;
     _activeDownloads[item.id] = item;
     _dequeue(item);
     item.status = WorkItemStatus.downloading;
@@ -620,19 +649,43 @@ class ParallelThumbnailLoader {
     return true;
   }
 
+  /// Background downloads wait while durations are being read (they share
+  /// the link with those small reads) and never take more than one slot.
+  bool _backgroundSlotFree() {
+    if (_metadataQueue.isNotEmpty || _activeMetadata.isNotEmpty) return false;
+    final active = _activeDownloads.values.where((i) => i.background).length;
+    return active < _maxActiveBackgroundDownloads;
+  }
+
   /// Despacha um slot de metadata. Retorna true se despachado.
   bool _dispatchMetadataSlot() {
+    // Highest priority first (cells on screen), FIFO within a priority. The
+    // queue holds one entry per video, so a linear scan is cheap.
     ThumbnailWorkItem? item;
-    while (_metadataQueue.isNotEmpty) {
-      final candidate = _metadataQueue.removeFirst();
-      if (_isDispatchable(candidate)) {
-        item = candidate;
-        break;
+    var stale = false;
+    for (final candidate in _metadataQueue) {
+      if (!_isDispatchable(candidate)) {
+        stale = true;
+        continue;
       }
-      _dequeue(candidate);
+      if (item == null || candidate.priority.index < item.priority.index) {
+        item = candidate;
+        if (item.priority == LoadPriority.critical) break;
+      }
+    }
+    if (stale) {
+      final dead = _metadataQueue.where((i) => !_isDispatchable(i)).toList();
+      _metadataQueue.removeWhere((i) => !_isDispatchable(i));
+      for (final candidate in dead) {
+        _dequeue(candidate);
+      }
     }
 
-    if (item == null) return false;
+    if (item == null) {
+      _updateMetadataBusy();
+      return false;
+    }
+    _metadataQueue.remove(item);
 
     _activeMetadata[item.id] = item;
     _dequeue(item);
@@ -778,7 +831,12 @@ class ParallelThumbnailLoader {
         }
       }
 
-      // Download completo (fallback)
+      // Download completo (fallback). Not for large videos: a thumbnail is not
+      // worth pulling a whole clip over the network.
+      if (item.isVideo &&
+          ((item.item['size'] as num?) ?? 0) > _maxVideoFullFetchBytes) {
+        throw Exception('No thumbnail from partial reads of ${item.name}');
+      }
       var attempts = 0;
       while (attempts < _maxRetries) {
         attempts++;
@@ -811,6 +869,7 @@ class ParallelThumbnailLoader {
       item.status = WorkItemStatus.failed;
       _stats.downloadsFailed++;
       _failedPaths.add(item.path);
+      if (item.type == WorkType.thumbnail) _failedThumbnails.add(item.path);
       item.onError?.call(e.toString());
       _cleanupItem(item);
       return;
@@ -1121,6 +1180,7 @@ class ParallelThumbnailLoader {
       debugPrint('$_tag Processing error for ${item.name}: $e');
       item.error = e.toString();
       item.status = WorkItemStatus.failed;
+      _failedThumbnails.add(item.path);
       _stats.thumbnailsFailed++;
       _failedPaths.add(item.path);
       item.onError?.call(e.toString());
@@ -1234,6 +1294,8 @@ class ParallelThumbnailLoader {
   ) async {
     try {
       // VideoThumbnail supports network URIs when accessible locally (HTTP)
+      // The caller closes the proxy source afterwards, which also stops an
+      // extractor still reading after the timeout.
       final thumb = await VideoThumbnail.thumbnailFile(
         video: proxyUri.toString(),
         thumbnailPath: outPath,
@@ -1241,7 +1303,7 @@ class ParallelThumbnailLoader {
         maxHeight: 256,
         quality: 70,
         timeMs: 1000,
-      );
+      ).timeout(const Duration(seconds: 15));
       if (thumb != null && thumb.isNotEmpty) return thumb;
     } catch (e) {
       debugPrint('$_tag Proxy-based thumbnail failed: $e');
@@ -1433,6 +1495,7 @@ class ParallelThumbnailLoader {
     }
     if (identical(_activeMetadata[item.id], item)) {
       _activeMetadata.remove(item.id);
+      _updateMetadataBusy();
     }
 
     if (item.cancelled || item.status == WorkItemStatus.failed) {

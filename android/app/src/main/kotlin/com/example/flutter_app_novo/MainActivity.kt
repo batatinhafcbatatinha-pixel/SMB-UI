@@ -39,11 +39,15 @@ class MainActivity : FlutterActivity() {
     // Serialize Android-side SMB work to avoid closing a share while another task is using it.
     private val executor = Executors.newSingleThreadExecutor()
     // Separate pool for chunk reads to keep video streaming responsive under 4K prefetch.
-    // Reduce threads to avoid overwhelming the server and triggering connection closures.
-    private val streamExecutor = Executors.newFixedThreadPool(2)
+    // Kept small to avoid overwhelming the server. Room for the loader's duration probes
+    // (small header reads) next to the thumbnail extractor's reads.
+    private val streamExecutor = Executors.newFixedThreadPool(4)
     // Video playback reads: never queued behind thumbnail/metadata chunk reads.
     // Sized for the proxy's 3 speculative reads plus the one playback waits on.
     private val playbackExecutor = Executors.newFixedThreadPool(4)
+    // Share and folder listings: what the user is waiting on. Kept off the shared
+    // executor, where a whole-file fetch or a thumbnail could hold them for seconds.
+    private val browseExecutor = Executors.newSingleThreadExecutor()
     private val metadataExecutor = Executors.newSingleThreadExecutor()
     // Parallel range reads for fetchFile (whole-file downloads).
     private val fetchReadWindow = 4
@@ -340,7 +344,7 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "listShares" -> {
-                    executor.execute {
+                    browseExecutor.execute {
                         var connection: Connection? = null
                         var session: Session? = null
                         var ip: String = ""
@@ -363,6 +367,8 @@ class MainActivity : FlutterActivity() {
                             val shareNames = mutableListOf<String>()
                             val sharesToTest = listOf("Documentos", "Users", "Public", "Downloads", "Fotos")
 
+                            // One probe at a time: in parallel on a fresh session they waited
+                            // on SMB credits and took ~1 s instead of ~0.1 s.
                             for (name in sharesToTest) {
                                 try {
                                     sess.connectShare(name).close()
@@ -383,7 +389,7 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "listDirectory" -> {
-                    executor.execute {
+                    browseExecutor.execute {
                         var ip: String = ""
                         var shareName: String = ""
                         var path: String = ""
@@ -1108,6 +1114,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         super.onDestroy()
         metadataExecutor.shutdownNow()
+        browseExecutor.shutdownNow()
         thumbExecutor.shutdownNow()
         fetchReadPool.shutdownNow()
         playbackExecutor.shutdownNow()

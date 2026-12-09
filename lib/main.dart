@@ -610,54 +610,19 @@ class _MainScreenState extends State<MainScreen> {
     }
   }
 
-  Future<void> _openShares(Map server) async {
-    try {
-      final result = await SMBClient.listShares(
-        server['ip'] as String,
-        username: _username,
-        password: _password,
-      );
+  // Server whose shares are being fetched. Taps meanwhile are ignored: each
+  // one used to queue another fetch and, later, another share dialog.
+  String? _openingServer;
+  static const _sharesCachePrefix = 'shares:';
 
-      if (!mounted) return;
-      if (result.success && result.data != null && result.data!.isNotEmpty) {
-        final chosen = await showDialog<String?>(
-          context: context,
-          builder: (c) => SimpleDialog(
-            title: Text(t(context, 'selectShare')),
-            children: result.data!
-                .map<Widget>(
-                  (s) => SimpleDialogOption(
-                    onPressed: () => Navigator.pop(c, s.toString()),
-                    child: Text(s.toString()),
-                  ),
-                )
-                .toList(),
-          ),
-        );
-
-        if (chosen != null) {
-          if (!mounted) return;
-          // Register connection for keepalive tracking
-          smbConnectionManager.registerConnection(
-            '${server['ip']}:$chosen',
-            server['ip'] as String,
-            chosen,
-            username: _username,
-            password: _password,
-          );
-
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => DirectoryScreen(
-                ip: server['ip'] as String,
-                share: chosen,
-                username: _username,
-                password: _password,
-              ),
-            ),
-          );
-        }
-      } else {
+  Future<List<String>?> _fetchShares(String ip) async {
+    final result = await SMBClient.listShares(
+      ip,
+      username: _username,
+      password: _password,
+    );
+    if (!result.success || result.data == null || result.data!.isEmpty) {
+      if (mounted) {
         setState(() {
           _status = t(
             context,
@@ -666,11 +631,83 @@ class _MainScreenState extends State<MainScreen> {
           );
         });
       }
+      return null;
+    }
+    final shares = result.data!.map((s) => s.toString()).toList();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList('$_sharesCachePrefix$ip', shares);
+    } catch (e) {
+      debugPrint('Failed caching shares for $ip: $e');
+    }
+    return shares;
+  }
+
+  Future<void> _openShares(Map server) async {
+    final ip = server['ip'] as String;
+    if (_openingServer != null) return;
+    setState(() => _openingServer = ip);
+    try {
+      List<String>? shares;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        shares = prefs.getStringList('$_sharesCachePrefix$ip');
+      } catch (_) {}
+      if (shares != null && shares.isNotEmpty) {
+        // Open with the shares seen last time; refresh them for the next tap.
+        unawaited(_fetchShares(ip));
+      } else {
+        shares = await _fetchShares(ip);
+      }
+      if (!mounted || shares == null) return;
+      setState(() => _openingServer = null);
+
+      final chosen = await showDialog<String?>(
+        context: context,
+        builder: (c) => SimpleDialog(
+          title: Text(t(context, 'selectShare')),
+          children: shares!
+              .map<Widget>(
+                (s) => SimpleDialogOption(
+                  onPressed: () => Navigator.pop(c, s),
+                  child: Text(s),
+                ),
+              )
+              .toList(),
+        ),
+      );
+
+      if (chosen != null) {
+        if (!mounted) return;
+        // Register connection for keepalive tracking
+        smbConnectionManager.registerConnection(
+          '$ip:$chosen',
+          ip,
+          chosen,
+          username: _username,
+          password: _password,
+        );
+
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => DirectoryScreen(
+              ip: ip,
+              share: chosen,
+              username: _username,
+              password: _password,
+            ),
+          ),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _status = t(context, 'error', params: {'error': '$e'});
       });
+    } finally {
+      if (mounted && _openingServer == ip) {
+        setState(() => _openingServer = null);
+      }
     }
   }
 
@@ -812,12 +849,20 @@ class _MainScreenState extends State<MainScreen> {
                                 child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Icon(
-                                      Icons.dns_rounded,
-                                      color: Theme.of(
-                                        context,
-                                      ).colorScheme.primary,
-                                    ),
+                                    if (_openingServer == ip)
+                                      const SizedBox.square(
+                                        dimension: 24,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2.5,
+                                        ),
+                                      )
+                                    else
+                                      Icon(
+                                        Icons.dns_rounded,
+                                        color: Theme.of(
+                                          context,
+                                        ).colorScheme.primary,
+                                      ),
                                     const SizedBox(height: 12),
                                     Text(
                                       '$name',
@@ -925,6 +970,11 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
 
   // Viewport-first thumbnail scheduler (lightweight and cancelable).
   final Set<String> _viewportQueuedPaths = <String>{};
+  // Videos whose duration probe was already queued.
+  final Set<String> _metadataQueuedPaths = <String>{};
+  // Sorting by duration and some videos' durations are still unknown. Cells
+  // without a duration may still move, so their thumbnails wait.
+  bool _durationScanPending = false;
   int _preloadGeneration = 0;
 
   FolderViewPreferences? _folderViews;
@@ -980,9 +1030,34 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     return p;
   }
 
+  // Also fires inside cancelAll() while switching folders: settle on the next
+  // event-loop turn, once the switch has marked the old folder cancelled.
+  void _onMetadataBusyChanged() => Timer.run(_settleDurationScan);
+
+  void _settleDurationScan() {
+    if (!mounted || _thumbnailLoadingCancelled || !_durationScanPending) {
+      return;
+    }
+    if (ParallelThumbnailLoader().metadataBusy.value) return;
+    // Every duration that could be read is in: sort a last time. That rebuild
+    // also requests the thumbnails that were waiting for their final position.
+    _durationScanPending = false;
+    if (sortType == 'duration') {
+      _durationSortTimer?.cancel();
+      _durationSortTimer = null;
+      _sortMedia(
+        'duration',
+        restartBackgroundLoading: true,
+        persist: false,
+        startDurationScan: false,
+      );
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    ParallelThumbnailLoader().metadataBusy.addListener(_onMetadataBusyChanged);
     _bootstrap();
     // Subscribe to thumbnail-ready events and update UI in a controlled way
     _thumbnailEventSub = thumbnailReadyBus.stream.listen((ev) {
@@ -1011,6 +1086,12 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     _durationSortTimer?.cancel();
     _durationSortTimer = null;
     _thumbUpdateTimer?.cancel();
+    ParallelThumbnailLoader().metadataBusy.removeListener(
+      _onMetadataBusyChanged,
+    );
+    // Leaving the share: stop its queued thumbnails and duration reads, or they
+    // keep the SMB link busy while the user picks a server again.
+    ParallelThumbnailLoader().cancelAll();
     // Garante que o índice foi gravado antes de sair
     thumbCache.flush();
     super.dispose();
@@ -1055,10 +1136,16 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     }
     if (updatedAny) setState(() {});
     if (updatedAny && durationChanged && sortType == 'duration') {
-      _durationSortTimer ??= Timer(const Duration(milliseconds: 800), () {
+      // Re-sorting moves the cells under the user: not more than every 1.5 s.
+      _durationSortTimer ??= Timer(const Duration(milliseconds: 1500), () {
         _durationSortTimer = null;
         if (!mounted || sortType != 'duration') return;
-        _sortMedia('duration', restartBackgroundLoading: false, persist: false);
+        _sortMedia(
+          'duration',
+          restartBackgroundLoading: false,
+          persist: false,
+          startDurationScan: false,
+        );
       });
     }
   }
@@ -1177,6 +1264,7 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     _preloadGeneration++;
     _thumbnailLoadingCancelled = true;
     _viewportQueuedPaths.clear();
+    _metadataQueuedPaths.clear();
   }
 
   void _enqueueViewportThumbnail(
@@ -1189,76 +1277,101 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     final path = item['path'] as String?;
     if (path == null || path.isEmpty) return;
     final key = _normalizePath(path);
+    final name = item['name'] as String? ?? '';
+    final loader = ParallelThumbnailLoader();
+    final workItems = <ThumbnailWorkItem>[];
 
     final needsDuration =
         sortType == 'duration' &&
-        _isVideoFile(item['name'] as String?) &&
+        _isVideoFile(name) &&
         item['duration'] == null &&
         thumbCache.getDuration(key) == null;
-    if (_viewportQueuedPaths.contains(key) && !needsDuration) {
-      if (priority != LoadPriority.low) {
-        ParallelThumbnailLoader().promotePath(key, priority);
+    if (needsDuration) {
+      if (_metadataQueuedPaths.add(key)) {
+        workItems.add(
+          ThumbnailWorkItem(
+            id: '${key}_meta',
+            ip: widget.ip,
+            share: widget.share,
+            path: key,
+            name: name,
+            username: widget.username,
+            password: widget.password,
+            type: WorkType.metadata,
+            item: item,
+            initialPriority: priority,
+            onError: (_) {
+              _metadataQueuedPaths.remove(key);
+            },
+          ),
+        );
+      } else if (priority != LoadPriority.low) {
+        // On screen now: read this duration before the rest of the folder.
+        loader.promotePath(key, priority);
       }
-      return;
     }
 
-    final name = (item['name'] as String?)?.toLowerCase() ?? '';
     final hasThumb = (item['thumb'] as String?)?.isNotEmpty == true;
-    final hasDuration = (item['duration'] as num?) != null;
-
-    final workItems = <ThumbnailWorkItem>[];
-
-    if (!hasThumb) {
-      workItems.add(
-        ThumbnailWorkItem(
-          id: '${key}_thumb',
-          ip: widget.ip,
-          share: widget.share,
-          path: key,
-          name: item['name'] as String? ?? '',
-          username: widget.username,
-          password: widget.password,
-          type: WorkType.thumbnail,
-          item: item,
-          initialPriority: priority,
-          onError: (_) {
-            _viewportQueuedPaths.remove(key);
-          },
-        ),
-      );
-    }
-
-    if (_isVideoFile(name) &&
+    // While durations are still coming in, a cell without one can still move
+    // anywhere in the grid: loading its thumbnail now is mostly wasted.
+    final deferThumb =
+        _durationScanPending &&
         sortType == 'duration' &&
-        !hasDuration &&
-        thumbCache.getDuration(key) == null) {
-      workItems.add(
-        ThumbnailWorkItem(
-          id: '${key}_meta',
-          ip: widget.ip,
-          share: widget.share,
-          path: key,
-          name: item['name'] as String? ?? '',
-          username: widget.username,
-          password: widget.password,
-          type: WorkType.metadata,
-          item: item,
-          initialPriority: priority,
-          onError: (_) {
-            _viewportQueuedPaths.remove(key);
-          },
-        ),
-      );
+        item['duration'] == null;
+    if (!hasThumb && !deferThumb) {
+      if (_viewportQueuedPaths.contains(key)) {
+        if (priority != LoadPriority.low) loader.promotePath(key, priority);
+      } else {
+        _viewportQueuedPaths.add(key);
+        workItems.add(
+          ThumbnailWorkItem(
+            id: '${key}_thumb',
+            ip: widget.ip,
+            share: widget.share,
+            path: key,
+            name: name,
+            username: widget.username,
+            password: widget.password,
+            type: WorkType.thumbnail,
+            item: item,
+            initialPriority: priority,
+            onError: (_) {
+              _viewportQueuedPaths.remove(key);
+            },
+          ),
+        );
+      }
     }
 
     if (workItems.isEmpty) return;
-
-    _viewportQueuedPaths.add(key);
     try {
-      ParallelThumbnailLoader().addItems(workItems);
+      loader.addItems(workItems);
+      // The loader may already hold this video's thumbnail (queued in the
+      // background after its duration was read): move it up as well.
+      if (priority != LoadPriority.low) loader.promotePath(key, priority);
     } catch (_) {
       _viewportQueuedPaths.remove(key);
+      _metadataQueuedPaths.remove(key);
     }
+  }
+
+  // Cells built in one frame, top to bottom. The loader serves on-screen work
+  // most recent first (right after a fling that is where the user stopped), so
+  // they are handed over bottom-up and the grid fills from the top.
+  final List<Map<dynamic, dynamic>> _builtCells = [];
+
+  void _queueCellThumbnail(Map<dynamic, dynamic> item) {
+    if (_builtCells.isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final cells = List.of(_builtCells.reversed);
+        _builtCells.clear();
+        if (!mounted || _thumbnailLoadingCancelled) return;
+        for (final cell in cells) {
+          _enqueueViewportThumbnail(cell, priority: LoadPriority.critical);
+        }
+      });
+    }
+    _builtCells.add(item);
   }
 
   void _restartBackgroundPreload() {
@@ -1280,6 +1393,9 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
         await Future<void>.delayed(const Duration(milliseconds: 16));
       }
     }
+    // Every video is queued by now. If none needed a probe (all failed before,
+    // or all cached), the busy flag never flipped: settle the scan here.
+    _settleDurationScan();
   }
 
   void _applyAdaptiveLoaderConfig() {
@@ -1482,8 +1598,19 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     String type, {
     bool restartBackgroundLoading = true,
     bool persist = true,
+    bool startDurationScan = true,
   }) {
     if (_folderViews == null) return;
+    if (type != 'duration') {
+      _durationScanPending = false;
+    } else if (startDurationScan) {
+      _durationScanPending = mediaItems.any(
+        (m) =>
+            m['duration'] == null &&
+            _isVideoFile(m['name'] as String?) &&
+            thumbCache.getDuration(m['path'] as String? ?? '') == null,
+      );
+    }
     setState(() {
       sortType = type;
       ParallelThumbnailLoader().currentSortType = type;
@@ -2348,10 +2475,7 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
                         final isMedia = item['is_media'] == true;
 
                         if (isMedia && !_thumbnailLoadingCancelled) {
-                          _enqueueViewportThumbnail(
-                            item,
-                            priority: LoadPriority.critical,
-                          );
+                          _queueCellThumbnail(item);
                         }
 
                         if (isDir) {

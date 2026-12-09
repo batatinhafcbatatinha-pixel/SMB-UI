@@ -32,6 +32,7 @@ Future<double?> readRemoteMp4Duration({
         length: length,
         username: username,
         password: password,
+        headerProbe: true,
       );
       if (!result.success) throw StateError('Metadata read failed');
       return result.data?['bytes'] as Uint8List? ?? Uint8List(0);

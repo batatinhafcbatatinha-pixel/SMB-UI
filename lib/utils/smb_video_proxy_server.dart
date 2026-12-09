@@ -263,6 +263,11 @@ class SmbVideoProxyServer {
         )
         .replaceAll('=', '');
 
+    // A thumbnail needs the index and a frame near the start. Some files made
+    // the extractor read on through most of the file (75 s for a 69 MB clip on
+    // Wi-Fi), holding a loader slot and the link: past the budget the source
+    // is closed, which ends the extractor's reads.
+    var thumbnailBytes = 0;
     _sources[token] = _SmbVideoSource(
       ip: ip,
       share: share,
@@ -281,6 +286,13 @@ class SmbVideoProxyServer {
         maxChunks: maxChunks,
         prefetchChunks: prefetchChunks,
         fetchChunk: (chunkStart, chunkLength) async {
+          if (thumbnailOnly) {
+            thumbnailBytes += chunkLength;
+            if (thumbnailBytes > _thumbnailReadBudget) {
+              unregisterSource(token);
+              throw StateError('Thumbnail read budget exhausted');
+            }
+          }
           final watch = Stopwatch()..start();
           final chunkResult = await SMBClient.readSmbFileChunk(
             ip,
@@ -331,6 +343,8 @@ class SmbVideoProxyServer {
       'http://$loopbackAddr:${_server!.port}/video?token=$token',
     );
   }
+
+  static const int _thumbnailReadBudget = 8 * 1024 * 1024;
 
   /// Aborts sources opened for thumbnail extraction. Their extractor keeps
   /// issuing range reads after the loader cancels; failing them fast frees

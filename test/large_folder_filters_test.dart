@@ -67,7 +67,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 40));
       emitThumbnailReady('/large/00001.mp4', null, duration: 130);
       await tester.pump(const Duration(milliseconds: 40));
-      await tester.pump(const Duration(milliseconds: 900));
+      await tester.pump(const Duration(milliseconds: 1600));
       await tester.pump();
       expect(find.text('00001.mp4'), findsWidgets);
       await tester.ensureVisible(find.byType(FilterChip));
