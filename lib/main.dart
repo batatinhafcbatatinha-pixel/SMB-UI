@@ -165,6 +165,7 @@ final Map<String, Map<String, String>> _localizedStrings = {
     'loginTitle': 'Server login',
     'loginRefused': 'The server refused this user or password.',
     'anonymousRefused': 'This server does not accept anonymous access. Enter a user and password.',
+    'videoUnplayable': "This video can't be played. The file may be damaged or incomplete, or its format is not supported.",
     'username': 'User',
     'password': 'Password',
     'showPassword': 'Show password',
@@ -214,6 +215,7 @@ final Map<String, Map<String, String>> _localizedStrings = {
     'loginTitle': 'Login do servidor',
     'loginRefused': 'O servidor recusou este usuário ou senha.',
     'anonymousRefused': 'Este servidor não aceita acesso anônimo. Informe usuário e senha.',
+    'videoUnplayable': 'Não foi possível reproduzir este vídeo. O arquivo pode estar danificado ou incompleto, ou o formato não é suportado.',
     'username': 'Usuário',
     'password': 'Senha',
     'showPassword': 'Mostrar senha',
@@ -466,6 +468,7 @@ class _MainScreenState extends State<MainScreen> {
   // The login given for each server, asked the first time it is opened and
   // kept: an empty user is the "Anonymous" choice.
   static const _loginPrefix = 'login:';
+  static const _sealedLogin = 'sealed1';
   final Map<String, ({String user, String password})> _logins = {};
 
   Future<({String user, String password})?> _savedLogin(String ip) async {
@@ -475,7 +478,16 @@ class _MainScreenState extends State<MainScreen> {
       final prefs = await SharedPreferences.getInstance();
       final v = prefs.getStringList('$_loginPrefix$ip');
       if (v == null || v.length != 2) return null;
-      return _logins[ip] = (user: v[0], password: v[1]);
+      if (v[0] == _sealedLogin) {
+        final opened = await SMBClient.openSecret(v[1]);
+        if (opened == null) return null; // asked again
+        final parts = (jsonDecode(opened) as List).cast<String>();
+        return _logins[ip] = (user: parts[0], password: parts[1]);
+      }
+      // Saved in clear by an earlier version: sealed now.
+      final login = (user: v[0], password: v[1]);
+      await _keepLogin(ip, login);
+      return login;
     } catch (_) {
       return null;
     }
@@ -485,7 +497,13 @@ class _MainScreenState extends State<MainScreen> {
     _logins[ip] = login;
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList('$_loginPrefix$ip', [login.user, login.password]);
+      final sealed = await SMBClient.sealSecret(jsonEncode([login.user, login.password]));
+      if (sealed == null) {
+        // Never written in clear: without the Keystore it lasts this session.
+        await prefs.remove('$_loginPrefix$ip');
+        return;
+      }
+      await prefs.setStringList('$_loginPrefix$ip', [_sealedLogin, sealed]);
     } catch (e) {
       debugPrint('Failed saving the login for $ip: $e');
     }
@@ -3140,6 +3158,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   // Load timing, logged as [MEDIA_TIMING] to compare media open/switch costs.
   final Stopwatch _loadWatch = Stopwatch();
   bool _firstPlayLogged = false;
+  Timer? _unplayableCheck;
 
   void _logTiming(String event) {
     debugPrint(
@@ -3194,6 +3213,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
   @override
   void dispose() {
+    _unplayableCheck?.cancel();
     _cancelActiveFetch();
     _downloadCancelToken?.value = true;
     _controlsHideTimer?.cancel();
@@ -3220,6 +3240,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       ..reset()
       ..start();
     _firstPlayLogged = false;
+    _unplayableCheck?.cancel();
+    _unplayableCheck = null;
     _cancelActiveFetch();
     _logTiming('load start, size=${currentItem['size']}');
 
@@ -3660,6 +3682,36 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     final controller = _videoController!;
     final value = controller.value;
     if (!mounted) return;
+
+    // A file VLC cannot play (damaged, cut short, an unknown format) reports an
+    // error, or ends at once without a frame: said so, instead of a black
+    // screen with a play button that does nothing.
+    // A good file also passes through "stopped" before its first frame, so a
+    // stop without a frame only counts when it lasts.
+    bool stuck(VlcPlayerValue v) =>
+        !_firstPlayLogged &&
+        !v.isPlaying &&
+        v.duration <= Duration.zero &&
+        (v.playingState == PlayingState.ended ||
+            v.playingState == PlayingState.stopped);
+    void unplayable() {
+      if (!mounted || error != null || _videoController != controller) return;
+      debugPrint('Video unplayable: ${currentItem['name']} '
+          'state=${controller.value.playingState} error=${controller.value.errorDescription}');
+      controller.removeListener(_videoListener);
+      setState(() => error = t(context, 'videoUnplayable'));
+    }
+
+    if (value.hasError || value.playingState == PlayingState.error) {
+      unplayable();
+      return;
+    }
+    if (stuck(value)) {
+      _unplayableCheck ??= Timer(const Duration(seconds: 3), () {
+        _unplayableCheck = null;
+        if (_videoController == controller && stuck(controller.value)) unplayable();
+      });
+    }
 
     final pos = value.position;
     final dur = value.duration;
@@ -4443,9 +4495,24 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               _buildLoadingPlaceholder()
             else if (error != null)
               Center(
-                child: Text(
-                  error!,
-                  style: const TextStyle(color: Colors.white),
+                child: Padding(
+                  padding: const EdgeInsets.all(32),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.broken_image_outlined,
+                        color: Colors.white70,
+                        size: 56,
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        error!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white, fontSize: 16),
+                      ),
+                    ],
+                  ),
                 ),
               )
             else if ((_isVideo() && _videoController != null) ||
@@ -4508,7 +4575,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                   textAlign: TextAlign.center,
                 ),
               ),
-            if (_isVideo() &&
+            if (error == null && _isVideo() &&
                 _videoController != null &&
                 _videoController!.value.isInitialized &&
                 !_videoController!.value.isPlaying)
@@ -4537,7 +4604,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                   ],
                 ),
               ),
-            if (_isVideo() &&
+            if (error == null && _isVideo() &&
                 _videoController != null &&
                 _videoController!.value.isInitialized)
               Positioned(

@@ -105,6 +105,41 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // The saved logins are sealed with an AES key kept in the Android Keystore:
+    // it never leaves the phone's secure hardware, and goes with the app.
+    private val keyAlias = "saved_logins"
+
+    private fun loginKey(): javax.crypto.SecretKey {
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(keyAlias, null) as? javax.crypto.SecretKey)?.let { return it }
+        val gen = javax.crypto.KeyGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            android.security.keystore.KeyGenParameterSpec.Builder(
+                keyAlias,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return gen.generateKey()
+    }
+
+    private fun seal(text: String): String {
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, loginKey())
+        val out = cipher.iv + cipher.doFinal(text.toByteArray(Charsets.UTF_8))
+        return android.util.Base64.encodeToString(out, android.util.Base64.NO_WRAP)
+    }
+
+    private fun unseal(sealed: String): String {
+        val data = android.util.Base64.decode(sealed, android.util.Base64.NO_WRAP)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, loginKey(), javax.crypto.spec.GCMParameterSpec(128, data, 0, 12))
+        return String(cipher.doFinal(data, 12, data.size - 12), Charsets.UTF_8)
+    }
+
     private fun isLoginRefused(e: Throwable?): Boolean {
         var c = e
         while (c != null) {
@@ -380,6 +415,15 @@ class MainActivity : FlutterActivity() {
                 if (ip != null && user != null) rememberLogin(ip, user, call.argument<String>("password") ?: "")
             }
             when (call.method) {
+                "sealSecret", "openSecret" -> {
+                    val text = call.argument<String>("text") ?: ""
+                    try {
+                        result.success(if (call.method == "sealSecret") seal(text) else unseal(text))
+                    } catch (e: Exception) {
+                        Log.w("SMB_PLUGIN", "${call.method} failed: ${e.javaClass.simpleName}")
+                        result.error("SECRET_ERROR", e.javaClass.simpleName, null)
+                    }
+                }
                 "discoverNetwork" -> {
                     // Own thread: the shared SMB executor may be busy with a long listing/fetch.
                     Thread {

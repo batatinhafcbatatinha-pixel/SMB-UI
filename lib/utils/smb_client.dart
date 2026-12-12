@@ -95,6 +95,24 @@ class SMBClient {
 
   static const platform = MethodChannel('smb_channel');
 
+  /// [text] sealed with the app's key in the Android Keystore; null if that failed.
+  static Future<String?> sealSecret(String text) async {
+    try {
+      return await platform.invokeMethod<String>('sealSecret', {'text': text});
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// What [sealSecret] sealed; null if it cannot be opened (another install's key).
+  static Future<String?> openSecret(String sealed) async {
+    try {
+      return await platform.invokeMethod<String>('openSecret', {'text': sealed});
+    } catch (_) {
+      return null;
+    }
+  }
+
   static final Map<String, int> _fileSizeCache = {};
 
   static void _cacheFileSize(String key, int size) {
