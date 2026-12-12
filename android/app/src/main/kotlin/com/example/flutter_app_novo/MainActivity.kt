@@ -92,6 +92,36 @@ class MainActivity : FlutterActivity() {
      */
     private fun getOrCreateConnection(ip: String): Pair<Connection, Session> = createFreshConnection(ip)
 
+    // The login the person gave for each server, sent by Dart with every call:
+    // an empty user is the "Anonymous" choice.
+    private val credentials = ConcurrentHashMap<String, Pair<String, String>>()
+
+    private fun rememberLogin(ip: String, user: String, password: String) {
+        val login = user.trim() to password
+        if (credentials.put(ip, login) == login) return
+        // Another login for the server: its open sessions belonged to the old one.
+        synchronized(shareHandles) {
+            shareHandles.keys.filter { it.startsWith("$ip|") }.forEach { closeHandle(shareHandles.remove(it)) }
+        }
+    }
+
+    private fun isLoginRefused(e: Throwable?): Boolean {
+        var c = e
+        while (c != null) {
+            // A server that signs every message (Windows 11) cannot take a guest session.
+            if (c.message?.contains("guest account", ignoreCase = true) == true) return true
+            if (c is com.hierynomus.mssmb2.SMBApiException) {
+                val s = c.status
+                if (s == com.hierynomus.mserref.NtStatus.STATUS_LOGON_FAILURE ||
+                    s == com.hierynomus.mserref.NtStatus.STATUS_ACCESS_DENIED ||
+                    s == com.hierynomus.mserref.NtStatus.STATUS_ACCOUNT_DISABLED ||
+                    s == com.hierynomus.mserref.NtStatus.STATUS_PASSWORD_EXPIRED) return true
+            }
+            c = c.cause
+        }
+        return false
+    }
+
     // SMBClient.connect() hands back its pooled Connection for the host. If the socket
     // died while the app was in background, that Connection still reports isConnected
     // and every authenticate() fails with "Broken pipe". Force-closing it removes it
@@ -99,19 +129,34 @@ class MainActivity : FlutterActivity() {
     private fun createFreshConnection(ip: String): Pair<Connection, Session> {
         val connection = smbClient.connect(ip)
         val session = try {
-            authenticate(connection)
+            authenticate(connection, ip)
         } catch (e: Exception) {
             if (e is com.hierynomus.mssmb2.SMBApiException) throw e // e.g. bad credentials
             Log.w("SMB_PLUGIN", "Pooled connection to $ip is dead, reconnecting: ${e.message}")
             forceClose(connection)
-            authenticate(smbClient.connect(ip))
+            authenticate(smbClient.connect(ip), ip)
         }
         connectionCreationCounter.incrementAndGet()
         return Pair(session.connection, session)
     }
 
-    private fun authenticate(connection: Connection): Session =
-        connection.authenticate(AuthenticationContext("smbuser", "5723".toCharArray(), ""))
+    private fun authenticate(connection: Connection, ip: String): Session {
+        val (user, password) = credentials[ip] ?: ("" to "")
+        if (user.isNotEmpty()) {
+            // "DOMAIN\user" or "user@domain" as Windows takes them.
+            val (domain, name) = when {
+                '\\' in user -> user.substringBefore('\\') to user.substringAfter('\\')
+                else -> "" to user
+            }
+            return connection.authenticate(AuthenticationContext(name, password.toCharArray(), domain))
+        }
+        // Anonymous: a null session first, then the guest account, as file managers do.
+        return try {
+            connection.authenticate(AuthenticationContext.anonymous())
+        } catch (e: com.hierynomus.mssmb2.SMBApiException) {
+            connection.authenticate(AuthenticationContext.guest())
+        }
+    }
 
     private fun forceClose(connection: Connection) {
         try { connection.close(true) } catch (_: Exception) { }
@@ -329,6 +374,11 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+            runCatching {
+                val ip = call.argument<String>("ip")
+                val user = call.argument<String>("username")
+                if (ip != null && user != null) rememberLogin(ip, user, call.argument<String>("password") ?: "")
+            }
             when (call.method) {
                 "discoverNetwork" -> {
                     // Own thread: the shared SMB executor may be busy with a long listing/fetch.
@@ -358,25 +408,29 @@ class MainActivity : FlutterActivity() {
                                 getOrCreateConnection(ip)
                             } catch (e: Exception) {
                                 Log.e("SMB_PLUGIN", "Failed to connect to $ip", e)
-                                result.error("CONNECTION_ERROR", e.message, null)
+                                if (isLoginRefused(e)) result.error("AUTH_FAILED", e.message, null)
+                                else result.error("CONNECTION_ERROR", e.message, null)
                                 return@execute
                             }
                             connection = conn
                             session = sess
 
-                            val shareNames = mutableListOf<String>()
-                            val sharesToTest = listOf("Documentos", "Users", "Public", "Downloads", "Fotos")
-
-                            // One probe at a time: in parallel on a fresh session they waited
-                            // on SMB credits and took ~1 s instead of ~0.1 s.
-                            for (name in sharesToTest) {
-                                try {
-                                    sess.connectShare(name).close()
-                                    shareNames.add(name)
-                                } catch (_: Exception) { }
+                            // The server's own list of its shares (NetShareEnum over the
+                            // srvsvc pipe): disk shares only, not the hidden ones (C$, IPC$).
+                            val shareNames = try {
+                                val transport = com.rapid7.client.dcerpc.transport.SMBTransportFactories.SRVSVC.getTransport(sess)
+                                com.rapid7.client.dcerpc.mssrvs.ServerService(transport).shares1
+                                    .filter { (it.type and 0xFFFF) == 0 && !it.netName.endsWith("$") }
+                                    .map { it.netName }
+                                    .sortedWith(String.CASE_INSENSITIVE_ORDER)
+                            } catch (e: Throwable) {
+                                Log.w("SMB_PLUGIN", "Share enumeration failed on $ip, probing common names", e)
+                                // One probe at a time: in parallel on a fresh session they waited
+                                // on SMB credits and took ~1 s instead of ~0.1 s.
+                                listOf("Documentos", "Users", "Public", "Downloads", "Fotos").filter { name ->
+                                    runCatching { sess.connectShare(name).close() }.isSuccess
+                                }
                             }
-
-                            if (shareNames.isEmpty()) shareNames.add("Documentos")
                             result.success(shareNames)
 
                         } catch (e: Exception) {

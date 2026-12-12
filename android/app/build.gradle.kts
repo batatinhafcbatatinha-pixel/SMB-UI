@@ -73,6 +73,12 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.hierynomus:smbj:0.11.5")
+    // NetShareEnum (the server's list of its shares). Its own smbj and
+    // BouncyCastle would clash with the ones above; it runs on these.
+    implementation("com.rapid7.client:dcerpc:0.12.13") {
+        exclude(group = "com.hierynomus", module = "smbj")
+        exclude(group = "org.bouncycastle")
+    }
     implementation("net.engio:mbassador:1.3.0")
     implementation("org.slf4j:slf4j-api:1.7.36")
     implementation("org.slf4j:slf4j-simple:1.7.36")

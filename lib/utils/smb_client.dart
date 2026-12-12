@@ -90,6 +90,9 @@ class SMBResult<T> {
 
 /// SMB API client with automatic retry and connection management
 class SMBClient {
+  /// The error of a call whose login the server refused.
+  static const authFailed = 'AUTH_FAILED';
+
   static const platform = MethodChannel('smb_channel');
 
   static final Map<String, int> _fileSizeCache = {};
@@ -122,6 +125,7 @@ class SMBClient {
     // Acquire semaphore to limit concurrent SMB operations
     if (!bypassSemaphore) await _smbSemaphore.acquire();
     if (kDebugMode && _smbSemaphore.current <= 1) {}
+    String? lastError;
 
     try {
       int attempt = 0;
@@ -153,6 +157,12 @@ class SMBClient {
             );
           }
         } on PlatformException catch (e) {
+          // A refused login is not tried again: repeating a wrong password can
+          // lock the account on the server.
+          if (e.code == 'AUTH_FAILED') {
+            return SMBResult.error(authFailed, retryCount: attempt);
+          }
+          lastError = e.message ?? e.code;
           attempt++;
           if (kDebugMode) {
             debugPrint(
@@ -192,7 +202,7 @@ class SMBClient {
       }
 
       return SMBResult.error(
-        'Operation failed after $maxAttempts attempts',
+        lastError ?? 'Operation failed after $maxAttempts attempts',
         retryCount: maxAttempts,
       );
     } finally {

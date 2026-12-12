@@ -162,6 +162,17 @@ final Map<String, Map<String, String>> _localizedStrings = {
     'cancel': 'Cancel',
     'add': 'Add',
     'removeServer': 'Remove server',
+    'loginTitle': 'Server login',
+    'loginRefused': 'The server refused this user or password.',
+    'anonymousRefused': 'This server does not accept anonymous access. Enter a user and password.',
+    'username': 'User',
+    'password': 'Password',
+    'showPassword': 'Show password',
+    'hidePassword': 'Hide password',
+    'anonymous': 'Anonymous',
+    'anonymousHint': 'No user or password, for shares open to everyone',
+    'connect': 'Connect',
+    'changeLogin': 'Change login',
   },
   'pt': {
     'appTitle': 'SMB Media Viewer',
@@ -200,6 +211,17 @@ final Map<String, Map<String, String>> _localizedStrings = {
     'cancel': 'Cancelar',
     'add': 'Adicionar',
     'removeServer': 'Remover servidor',
+    'loginTitle': 'Login do servidor',
+    'loginRefused': 'O servidor recusou este usuário ou senha.',
+    'anonymousRefused': 'Este servidor não aceita acesso anônimo. Informe usuário e senha.',
+    'username': 'Usuário',
+    'password': 'Senha',
+    'showPassword': 'Mostrar senha',
+    'hidePassword': 'Esconder senha',
+    'anonymous': 'Anônimo',
+    'anonymousHint': 'Sem usuário nem senha, para pastas abertas a todos',
+    'connect': 'Conectar',
+    'changeLogin': 'Alterar login',
   },
 };
 
@@ -441,8 +463,176 @@ class _MainScreenState extends State<MainScreen> {
   String _status = 'Select a server to begin';
   bool _statusInitialized = false;
   List<Map<dynamic, dynamic>> _servers = [];
-  final String _username = '';
-  final String _password = '';
+  // The login given for each server, asked the first time it is opened and
+  // kept: an empty user is the "Anonymous" choice.
+  static const _loginPrefix = 'login:';
+  final Map<String, ({String user, String password})> _logins = {};
+
+  Future<({String user, String password})?> _savedLogin(String ip) async {
+    final known = _logins[ip];
+    if (known != null) return known;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final v = prefs.getStringList('$_loginPrefix$ip');
+      if (v == null || v.length != 2) return null;
+      return _logins[ip] = (user: v[0], password: v[1]);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _keepLogin(String ip, ({String user, String password}) login) async {
+    _logins[ip] = login;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList('$_loginPrefix$ip', [login.user, login.password]);
+    } catch (e) {
+      debugPrint('Failed saving the login for $ip: $e');
+    }
+  }
+
+  Future<void> _forgetLogin(String ip) async {
+    _logins.remove(ip);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('$_loginPrefix$ip');
+    } catch (_) {}
+  }
+
+  /// Asks for the server's login; null when the person cancels.
+  Future<({String user, String password})?> _askLogin(
+    String ip, {
+    bool refused = false,
+    ({String user, String password})? current,
+  }) {
+    final user = TextEditingController(text: current?.user ?? '');
+    final password = TextEditingController(text: current?.password ?? '');
+    var anonymous = current != null && current.user.isEmpty;
+    var hidden = true;
+    return showDialog<({String user, String password})>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, set) {
+          void submit() {
+            if (!anonymous && user.text.trim().isEmpty) return;
+            Navigator.pop(
+              c,
+              anonymous
+                  ? (user: '', password: '')
+                  : (user: user.text.trim(), password: password.text),
+            );
+          }
+
+          return AlertDialog(
+            title: Text(t(context, 'loginTitle')),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(ip, style: Theme.of(c).textTheme.bodySmall),
+                  if (refused) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      t(context, current?.user.isEmpty == true ? 'anonymousRefused' : 'loginRefused'),
+                      style: TextStyle(color: Theme.of(c).colorScheme.error),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: user,
+                    enabled: !anonymous,
+                    autofocus: !anonymous,
+                    autocorrect: false,
+                    textInputAction: TextInputAction.next,
+                    decoration: InputDecoration(
+                      labelText: t(context, 'username'),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: password,
+                    enabled: !anonymous,
+                    obscureText: hidden,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => submit(),
+                    decoration: InputDecoration(
+                      labelText: t(context, 'password'),
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        tooltip: t(context, hidden ? 'showPassword' : 'hidePassword'),
+                        icon: Icon(hidden ? Icons.visibility : Icons.visibility_off),
+                        onPressed: anonymous ? null : () => set(() => hidden = !hidden),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  CheckboxListTile(
+                    value: anonymous,
+                    onChanged: (v) => set(() => anonymous = v ?? false),
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: Text(t(context, 'anonymous')),
+                    subtitle: Text(t(context, 'anonymousHint')),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(c),
+                child: Text(t(context, 'cancel')),
+              ),
+              ListenableBuilder(
+                listenable: user,
+                builder: (_, _) => FilledButton(
+                  onPressed: anonymous || user.text.trim().isNotEmpty ? submit : null,
+                  child: Text(t(context, 'connect')),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _serverOptions(Map server) async {
+    final ip = '${server['ip']}';
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(title: Text(ip), enabled: false),
+            ListTile(
+              leading: const Icon(Icons.key),
+              title: Text(t(context, 'changeLogin')),
+              onTap: () => Navigator.pop(c, 'login'),
+            ),
+            if (server['saved'] == true)
+              ListTile(
+                leading: const Icon(Icons.delete_outline),
+                title: Text(t(context, 'removeServer')),
+                onTap: () => Navigator.pop(c, 'remove'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (choice == 'remove') await _confirmRemoveServer(ip);
+    if (choice == 'login') {
+      final login = await _askLogin(ip, current: await _savedLogin(ip));
+      if (login == null || !mounted) return;
+      // Kept once the server takes it, like a first login.
+      await _openShares(server, login: login);
+    }
+  }
 
   // Servers typed in by the user, persisted so they show up on next launch.
   static const _savedServersKey = 'saved_servers';
@@ -549,7 +739,14 @@ class _MainScreenState extends State<MainScreen> {
         ],
       ),
     );
-    if (remove == true) await _removeSavedServer(ip);
+    if (remove == true) {
+      await _removeSavedServer(ip);
+      await _forgetLogin(ip);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove('$_sharesCachePrefix$ip');
+      } catch (_) {}
+    }
   }
 
   @override
@@ -615,12 +812,22 @@ class _MainScreenState extends State<MainScreen> {
   String? _openingServer;
   static const _sharesCachePrefix = 'shares:';
 
-  Future<List<String>?> _fetchShares(String ip) async {
+  /// The server's shares; null when it could not list them (the reason in
+  /// the status line), [SMBClient.authFailed] in [refused] when the login was refused.
+  Future<List<String>?> _fetchShares(
+    String ip,
+    ({String user, String password}) login, {
+    List<String>? refused,
+  }) async {
     final result = await SMBClient.listShares(
       ip,
-      username: _username,
-      password: _password,
+      username: login.user,
+      password: login.password,
     );
+    if (result.error == SMBClient.authFailed) {
+      refused?.add(SMBClient.authFailed);
+      return null;
+    }
     if (!result.success || result.data == null || result.data!.isEmpty) {
       if (mounted) {
         setState(() {
@@ -643,23 +850,47 @@ class _MainScreenState extends State<MainScreen> {
     return shares;
   }
 
-  Future<void> _openShares(Map server) async {
+  Future<void> _openShares(
+    Map server, {
+    ({String user, String password})? login,
+  }) async {
     final ip = server['ip'] as String;
     if (_openingServer != null) return;
     setState(() => _openingServer = ip);
     try {
+      // The login: asked the first time, then kept.
+      final changed = login != null;
+      login ??= await _savedLogin(ip);
+      if (login == null) {
+        setState(() => _openingServer = null);
+        login = await _askLogin(ip);
+        if (login == null || !mounted) return;
+        setState(() => _openingServer = ip);
+      }
       List<String>? shares;
       try {
         final prefs = await SharedPreferences.getInstance();
         shares = prefs.getStringList('$_sharesCachePrefix$ip');
       } catch (_) {}
-      if (shares != null && shares.isNotEmpty) {
+      if (!changed && shares != null && shares.isNotEmpty && _logins[ip] == login) {
         // Open with the shares seen last time; refresh them for the next tap.
-        unawaited(_fetchShares(ip));
+        unawaited(_fetchShares(ip, login));
       } else {
-        shares = await _fetchShares(ip);
+        while (true) {
+          final refused = <String>[];
+          shares = await _fetchShares(ip, login!, refused: refused);
+          if (!mounted) return;
+          if (refused.isEmpty) break;
+          setState(() => _openingServer = null);
+          login = await _askLogin(ip, refused: true, current: login);
+          if (login == null || !mounted) return;
+          setState(() => _openingServer = ip);
+        }
+        if (shares != null) await _keepLogin(ip, login);
       }
       if (!mounted || shares == null) return;
+      final user = login.user;
+      final password = login.password;
       setState(() => _openingServer = null);
 
       final chosen = await showDialog<String?>(
@@ -684,8 +915,8 @@ class _MainScreenState extends State<MainScreen> {
           '$ip:$chosen',
           ip,
           chosen,
-          username: _username,
-          password: _password,
+          username: user,
+          password: password,
         );
 
         Navigator.of(context).push(
@@ -693,8 +924,8 @@ class _MainScreenState extends State<MainScreen> {
             builder: (_) => DirectoryScreen(
               ip: ip,
               share: chosen,
-              username: _username,
-              password: _password,
+              username: user,
+              password: password,
             ),
           ),
         );
@@ -839,9 +1070,7 @@ class _MainScreenState extends State<MainScreen> {
                         final ip = s['ip'];
                         return GestureDetector(
                           onTap: () => _openShares(s),
-                          onLongPress: s['saved'] == true
-                              ? () => _confirmRemoveServer('$ip')
-                              : null,
+                          onLongPress: () => _serverOptions(s),
                           child: Card(
                             child: Center(
                               child: Padding(

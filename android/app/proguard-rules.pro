@@ -14,3 +14,12 @@
 
 # If you still see missing classes listed in build output, add them to -dontwarn
 # or include the required library on the classpath if you need that functionality.
+
+# dcerpc (share list): its classes are found by name; Guava refers to optional annotations.
+-keep class com.rapid7.client.dcerpc.** { *; }
+-dontwarn com.rapid7.client.dcerpc.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn com.google.j2objc.annotations.**
+-dontwarn org.checkerframework.**
+-dontwarn javax.annotation.**
+-dontwarn sun.misc.Unsafe
