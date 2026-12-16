@@ -36,7 +36,9 @@ aapt2 dump xmltree --file AndroidManifest.xml app-release.apk | grep extractNati
 apksigner verify app-release.apk
 ```
 
-`extractNativeLibs` is `false` before and `true` after. The APK was not
+`extractNativeLibs` is `false` before and `true` after. The table was measured
+on commit 75deeda; rebased onto 1e4ae24 (which adds the dcerpc library), the
+release APK with this change is 82.3 MiB (86,315,968 B). The APK was not
 installed and launched on a device in this pass: the only emulator was in use
 by another job and could not run a second instance.
 
