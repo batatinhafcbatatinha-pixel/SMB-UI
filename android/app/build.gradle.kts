@@ -40,6 +40,11 @@ android {
 
     packaging {
         jniLibs {
+            // The APK is sideloaded as one file carrying three ABIs (libvlc alone
+            // is ~40 MB per ABI). Compressing the native libs roughly halves the
+            // download and the APK kept on the device; Android extracts only the
+            // device's ABI at install time.
+            useLegacyPackaging = true
             pickFirsts += setOf("lib/**/libc++_shared.so")
         }
     }
