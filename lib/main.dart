@@ -14,6 +14,7 @@ import 'package:video_thumbnail/video_thumbnail.dart';
 // image package retained for rare operations; prefer native codec where possible
 
 // Memory optimization imports
+import 'utils/name_sort.dart';
 import 'utils/file_cache_manager.dart';
 import 'utils/smb_connection_manager.dart';
 import 'utils/smb_client.dart';
@@ -61,13 +62,6 @@ Future<void> deleteCachedFileIfNeeded(String? path) async {
   }
 }
 
-// Case-insensitive name order, falling back to the raw name for a stable order.
-int _compareNames(Map a, Map b) {
-  final an = a['name'] as String? ?? '';
-  final bn = b['name'] as String? ?? '';
-  final c = an.toLowerCase().compareTo(bn.toLowerCase());
-  return c != 0 ? c : an.compareTo(bn);
-}
 
 // Downloads left behind by a previous run (viewer files, partial thumbnail
 // reads). Nothing uses them at startup, and they used to pile up past 1 GB.
@@ -1731,7 +1725,7 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
             }
           }
 
-          folders.sort((a, b) => _compareNames(a, b));
+          sortByName(folders);
 
           setState(() {
             items = [...folders, ...media, ...otherFiles];
@@ -1868,8 +1862,8 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
               .where(
                 (item) => item['is_dir'] != true && item['is_media'] != true,
               )
-              .toList()
-            ..sort((a, b) => _compareNames(a, b));
+              .toList();
+      sortByName(otherFiles);
 
       // Sort folders by the selected type
       switch (type) {
@@ -1929,7 +1923,7 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
             final modComp = bMod.compareTo(aMod);
             if (modComp != 0) return modComp;
 
-            return _compareNames(a, b);
+            return compareNames(a, b);
           }
 
           folders.sort((a, b) {
@@ -1947,8 +1941,8 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
           });
           break;
         case 'name':
-          folders.sort((a, b) => _compareNames(a, b));
-          media.sort((a, b) => _compareNames(a, b));
+          sortByName(folders);
+          sortByName(media);
           break;
       }
 
